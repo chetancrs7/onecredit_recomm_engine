@@ -3,7 +3,7 @@ set windows-shell := ["C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail", "
 
 default: setup
 
-# Install the producer's dependencies.
+# Install every dependency from uv.lock, including the dev tools.
 setup:
     uv sync --locked
     if [ -f .pre-commit-config.yaml ]; then uv run --with pre-commit pre-commit install; fi
@@ -44,6 +44,8 @@ test-chaos:
 eval:
     uv run python -m company_recs.eval
 
-# To be used later
+# Lint, check formatting and type-check, as CI does (the provided producer keeps its own formatting).
 lint:
-    @echo "not implemented"
+    uv run ruff check .
+    uv run ruff format --check src tests
+    uv run pyright
