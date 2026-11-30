@@ -55,7 +55,7 @@ flowchart LR
     Q --> C[consumer.py]
     C -->|text to embed| E[embedder.py<br/>bge-small-en-v1.5]
     E -->|384-dim vector| C
-    C -->|one transaction, then ack| D[(Postgres + pgvector<br/>companies, processed_messages,<br/>company_events)]
+    C -->|one transaction, then ack| D[(Postgres + pgvector<br/>companies, processed_messages,<br/>company_events, dead_letters)]
     C -->|poison message, then ack| DLQ[(company-events-dlq)]
     A[api.py] -->|HNSW cosine search| D
     W[OneCredit portal] -->|GET /companies/id/similar| A
@@ -87,6 +87,7 @@ sequenceDiagram
 | `processed_messages (message_id PRIMARY KEY)` | Deduplication. The id is the AMQP `message_id`, else the event's own, else `sha256(body)`. It is inserted in the same transaction as the change, so "seen" and "applied" commit together or not at all. |
 | `company_events` (raw `jsonb`, message id, company id) | Audit. Every applied, stale or strike-off event is kept as received, so any row can be explained and the table could be rebuilt from it. |
 | `pending_strike_offs` | A strike-off for a company we haven't seen yet. It is applied when the first upsert arrives, if the strike-off is newer. |
+| `dead_letters (message_id PRIMARY KEY, error)` | Deduplication for messages that can't be parsed. They never reach `processed_messages`, so without this every replay of the feed added the same 37 messages to the dead-letter queue again. |
 
 Migrations are plain SQL files in [`migrations/`](migrations/), applied in name order. Each runs in a transaction
 under an advisory lock, so it is safe to run them from every process.
@@ -107,8 +108,16 @@ forever (requeue) or be dropped (no requeue, no dead-letter exchange). Instead, 
 messages itself. It publishes the message to `company-events-dlq`, a durable queue it owns, with the reason in
 an `error` header and the original `message_id`. Publisher confirms are on, so the publish is acknowledged
 before the original is acked. Poison means unparseable JSON, no usable id or `updatedAt`, a malformed `data`,
-or an unexpected error while applying it: 37 of the feed's 2,518 messages. A database outage is not poison: the
-message is nacked with requeue, and the consumer reconnects with backoff.
+or an unexpected error while applying it: 37 of the feed's 2,518 messages, 32 of them distinct. A database outage
+is not poison: the message is nacked with requeue, and the consumer reconnects with backoff.
+
+A message that can't be parsed is dead-lettered once. Its id (the AMQP `message_id`, else the SHA-256 of the
+body) and error go into `dead_letters` in the same transaction as the publish. The transaction commits after the
+publish is confirmed, and the message is acked after the commit. A repeat with the same error is acked as a
+duplicate, so replaying the feed leaves the dead-letter queue at 32. The worst case, a crash between the publish
+and the commit, is a second copy, never a lost one. A different error for the same id, for example after a parser
+change, dead-letters it again. An unexpected error while applying an event is not recorded, because it may be
+transient and a replay should retry it.
 
 **Ack only after commit, so acked means searchable.** The embedding is computed inside the transaction that
 writes the row, the dedup record and the audit row. The ack is sent only after that transaction commits, and
@@ -150,7 +159,7 @@ header and the request's JSON log line:
 | 200 | Found. `similar` may be empty if the company has no embedding (not possible through the consumer). |
 | 404 | No such company, a struck-off company, or an unknown path. |
 | 422 | `limit` outside 1 to 50, or not a number. The body adds an `errors` list. |
-| 503 | Postgres is down or the pool is exhausted, with `Retry-After: 1`. |
+| 503 | Postgres is down or the pool is exhausted, with `Retry-After: 1`. The handler waits at most 1 s for a pooled connection (`DB_WAIT_TIMEOUT_S`), so the portal can render the page without the panel. Before this it waited out the pool's 10 s default. |
 | 500 | Anything else. The exception text is logged, never returned. |
 
 There are also three operational endpoints:
@@ -167,13 +176,13 @@ random, a 384-dim hashed bag of words, and bge-small through the API's own `find
 - **Queries:** the 1,855 active companies with a description longer than 10 characters and a category.
 - **Candidates:** the 1,992 active companies.
 
-From [`eval/results.md`](eval/results.md):
+Both similarity retrievers give equal scores to the lower id. From [`eval/results.md`](eval/results.md):
 
 | Retriever | P@4 | NDCG@4 | MRR | N |
 |---|---:|---:|---:|---:|
 | random | 0.0880 | 0.0891 | 0.1740 | 1855 |
 | hashed-bow | 0.9454 | 0.9397 | 0.9554 | 1855 |
-| bge-small | 0.9523 | 0.9498 | 0.9712 | 1855 |
+| bge-small | 0.9350 | 0.9293 | 0.9447 | 1855 |
 
 The same eval with each query's exact-text twins removed from its candidates:
 
@@ -181,16 +190,26 @@ The same eval with each query's exact-text twins removed from its candidates:
 |---|---:|---:|---:|---:|
 | random | 0.0825 | 0.0820 | 0.1580 | 1855 |
 | hashed-bow | 0.3344 | 0.3385 | 0.3695 | 1855 |
-| bge-small | 0.5090 | 0.5127 | 0.5637 | 1855 |
+| bge-small | 0.5108 | 0.5167 | 0.5634 | 1855 |
 
-The first table looks excellent, but mostly it measures duplicate text. 1,651 of the 1,855 queries have at
-least 4 companies with exactly the same description, so any text retriever scores about 0.95 by finding them.
-bge-small beats the bag of words by only 0.01 NDCG@4 there, and the `just eval` guard (exit 1 unless bge-small
-wins) passes on that thin margin. The second table removes the twins: bge-small keeps about half its precision,
-the bag of words a third.
+**The first table mostly measures duplicate text, and there bge-small does not beat the bag of words.** 1,651 of
+the 1,855 queries have at least 4 companies with exactly the same description, so any text retriever scores
+about 0.94 by finding them. Which twins fill the 4 slots is a tie, and 59 shared descriptions belong to both
+categorised and uncategorised companies, so the tie rule matters:
 
-That gain is almost all on English text. With twins removed, bge-small's P@4 is 0.58 on English queries but
-0.34 on the 546 Malay ones, barely above the bag of words at 0.31. 94% of a Malay query's neighbours are also
+- An earlier version left bge-small's ties in HNSW's order. Two builds of the same feed then gave it 0.9498 and
+  0.9447 NDCG@4, both above the bag of words' 0.9397. That 0.9397 came from the lower-id rule, while bge-small
+  got HNSW's order: the comparison wasn't even.
+- With the same rule for both, bge-small scores 0.9293 against 0.9397. Averaged over 10 random tie orders it is
+  0.947 against 0.951, so the gap isn't an artefact of the lower-id rule.
+- The `just eval` guard (exit 1 unless bge-small's NDCG@4 is higher in this table) is kept as specified, so
+  `just eval` exits 1 on this feed. The results file is still written.
+
+**The second table is the one that measures the model.** Without twins, bge-small keeps about half its
+precision and the bag of words a third: 0.52 against 0.34 NDCG@4.
+
+That gain is almost all on English text. With twins removed, bge-small's P@4 is 0.59 on English queries but
+0.32 on the 564 Malay ones, barely above the bag of words at 0.30. 95% of a Malay query's neighbours are also
 Malay. bge-small-en-v1.5 is an English model, so it groups Malay descriptions by language, not by business:
 a tuition centre's nearest neighbour is accounting software, and the English and Malay oil-palm descriptions
 score only 0.61. (The language split uses a keyword heuristic.) A multilingual model is the first thing to try
@@ -238,8 +257,8 @@ the bottleneck, because it embeds one message at a time inside a transaction. Wh
 
 ## Testing
 
-`just test` runs 144 tests, `just test-chaos` the fault-injection subset, and CI runs lint, pyright and the
-whole suite on every push. Integration tests share one pgvector Postgres and one RabbitMQ container per run,
+`just test` runs 150 tests, `just test-chaos` the fault-injection subset, and `just lint` the same ruff and
+pyright checks that CI runs, with the whole suite, on every push. Integration tests share one pgvector Postgres and one RabbitMQ container per run,
 pinned to the `docker-compose.yml` images. Each test starts from empty tables and purged queues.
 
 Covered:
@@ -248,16 +267,16 @@ Covered:
   message.
 - **The consumer's transaction:** storing a company, duplicates, the message-id fallbacks, stale events and
   tie-breaks, skipping re-embedding, missing fields, strike-offs (including one that arrives early),
-  dead-lettering, requeue on a database outage, and rollback.
-- **The real feed:** 2,000 companies and 37 dead letters, the same table in order, reversed and shuffled with
-  redeliveries, and a second replay that changes nothing.
+  dead-lettering (once per message and error), requeue on a database outage, and rollback.
+- **The real feed:** 2,000 companies and 32 distinct dead letters, the same table in order, reversed and
+  shuffled with redeliveries, and a second replay that changes nothing, the dead-letter queue included.
 - **End to end through RabbitMQ:** a 100-message synthetic feed with known duplicates and reordering, read back
   through the API.
-- **Chaos through RabbitMQ:** the feed published twice, v2 before v1, a malformed message, no `message_id`, and
-  the database failing with messages waiting.
+- **Chaos through RabbitMQ:** the feed published twice, v2 before v1, a malformed message (once and twice), no
+  `message_id`, and the database failing with messages waiting.
 - **The API:** the similarity SQL and HNSW index with hand-made vectors (exact scores and order, `limit = 50`
-  filled), every error path, the probes and metrics.
-- **The eval:** the metric arithmetic, both baselines, and the guard both passing and failing.
+  filled), every error path, a 503 within the 1 s wait when Postgres is unreachable, the probes and metrics.
+- **The eval:** the metric arithmetic, both baselines, ties broken by id, and the guard both passing and failing.
 - **The real model** (`-m model`): shape, unit length, and that similar text is closer.
 
 Not covered:
@@ -279,6 +298,9 @@ Not covered:
 - **Personalisation:** ranking the panel by who is looking (their industry, past clicks), not only by the company.
 - **LLM explanations** ("why is this similar?"): designed below, not built.
 - **Auth and rate limiting** on the API, which assumes a trusted network today.
+- **A stable order for tied neighbours in the API.** `ORDER BY embedding <=> q` has no id tie-break, because
+  a second sort key stops HNSW from serving the order. Twins come back in the same order in practice, but
+  nothing guarantees it.
 - **Dedup and merging of near-duplicate companies.** Many companies share a description word for word, and a few
   descriptions are one sentence repeated dozens of times, so the panel can show four companies that are the
   same business.
