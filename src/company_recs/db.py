@@ -52,19 +52,26 @@ def get_pool() -> ConnectionPool[Connection]:
         return _pool
 
 
-def close_pool() -> None:
-    """Close the pool, if one is open. The next get_pool() creates a new one."""
+def close_pool(timeout: float = 5.0) -> None:
+    """Close the pool, if one is open. The next get_pool() creates a new one.
+
+    Waits up to `timeout` seconds for the pool's background workers to stop.
+    """
     global _pool
     with _pool_lock:
         if _pool is not None:
-            _pool.close()
+            _pool.close(timeout=timeout)
             _pool = None
 
 
 @contextmanager
-def conn() -> Generator[Connection]:
-    """Borrow a pooled connection. Commits on success, rolls back if the block raises."""
-    with get_pool().connection() as connection:
+def conn(timeout: float | None = None) -> Generator[Connection]:
+    """Borrow a pooled connection. Commits on success, rolls back if the block raises.
+
+    Waits up to `timeout` seconds for a connection (the pool's 10 s by default), then raises
+    `psycopg_pool.PoolTimeout`, an `OperationalError`.
+    """
+    with get_pool().connection(timeout=timeout) as connection:
         yield connection
 
 
