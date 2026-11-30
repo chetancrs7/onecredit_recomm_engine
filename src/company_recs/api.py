@@ -35,6 +35,7 @@ PROBLEM_JSON: Final = "application/problem+json"
 REQUEST_ID_HEADER: Final = "X-Request-ID"
 MAX_LIMIT: Final = 50
 READINESS_TIMEOUT_S: Final = 2.0
+DB_WAIT_TIMEOUT_S: Final = 1.0
 RETRY_AFTER_S: Final = 1
 UNMATCHED_ROUTE: Final = "unmatched"
 
@@ -241,9 +242,11 @@ def similar_companies(
     limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = get_settings().top_k,
 ) -> SimilarResponse:
     """Companies most similar to `company_id`, most similar first. Struck-off companies are
-    never returned, and `company_id` is matched case- and whitespace-insensitively."""
+    never returned, and `company_id` is matched case- and whitespace-insensitively. If no database
+    connection is free within `DB_WAIT_TIMEOUT_S`, the answer is a 503, so the portal can render
+    the page without the panel instead of waiting out the pool's 10 s timeout."""
     started = time.perf_counter()
-    with db.conn() as connection:
+    with db.conn(timeout=DB_WAIT_TIMEOUT_S) as connection:
         company, similar = find_similar(connection, normalise_company_id(company_id), limit)
     took_ms = (time.perf_counter() - started) * 1000
     return SimilarResponse(

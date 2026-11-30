@@ -29,8 +29,10 @@ The consumer logs one JSON line per message. The whole feed takes about 45 secon
 `company-events` queue in the RabbitMQ UI shows 0 messages. Then:
 
 - `companies` has 2,000 rows, every one with an embedding.
-- `company-events-dlq` holds the 37 messages that could not be used, each with an `error` header
-  (RabbitMQ UI → Queues → `company-events-dlq` → Get messages).
+- `company-events-dlq` holds the 32 distinct messages that could not be used, each with an `error`
+  header (RabbitMQ UI → Queues → `company-events-dlq` → Get messages). The feed has 37 such lines, but 5
+  are repeats. Each one is recorded in the `dead_letters` table, so a repeat, or publishing the feed
+  again, doesn't add another copy.
 - Prometheus metrics are at <http://127.0.0.1:9101/metrics> while it runs (`events_consumed_total`,
   `consumer_errors_total`, `embeddings_total`, `event_processing_seconds`).
 
@@ -60,8 +62,10 @@ just eval                       # about 20 seconds; writes eval/results.md
 ```
 
 It prints P@4, NDCG@4 and MRR for `random`, `hashed-bow` and `bge-small`, twice: as asked, and with each
-query's exact-text twins removed. It exits 1 if bge-small's NDCG@4 is not above hashed-bow's, so a run against an
-empty or wrongly embedded table fails loudly. `--seed` changes the random baseline; `--output` writes elsewhere:
+query's exact-text twins removed. It exits 1 if bge-small's NDCG@4 is not above hashed-bow's in the first table, so a run
+against an empty or wrongly embedded table fails loudly. On this feed it currently exits 1: with ties broken
+the same way for both, bge-small scores 0.9293 against the bag of words' 0.9397 there (see DESIGN.md,
+Evaluation). The results file is still written. `--seed` changes the random baseline; `--output` writes elsewhere:
 `uv run python -m company_recs.eval --output eval/other.md`.
 
 To start again from empty: `just down`, then `just up`.
@@ -69,11 +73,10 @@ To start again from empty: `just down`, then `just up`.
 ## Checks
 
 ```powershell
-uv run ruff check .
-uv run pyright
+just lint                       # ruff check, ruff format --check and pyright, as CI runs them
 just test                       # everything; Docker must be running (integration tests start their own Postgres and RabbitMQ, about 3 minutes)
 just test-chaos                 # only the chaos tests (about 2.5 minutes)
-just eval                       # recommendation quality on the loaded feed (needs the consumer run first)
+just eval                       # recommendation quality on the loaded feed (needs the consumer run first; exits 1 today)
 uv run pytest -q -m "not integration and not model"   # unit tests only, no Docker or model download
 ```
 

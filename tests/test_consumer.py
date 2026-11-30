@@ -225,6 +225,41 @@ class TestFailures:
         headers = published.properties.headers or {}
         assert "ValidationError" in str(headers["error"])
         assert _count("processed_messages") == 0
+        assert _count("dead_letters") == 1
+
+    def test_replayed_poison_message_is_dead_lettered_once(
+        self, deliver: Deliverer, channel: FakeChannel
+    ) -> None:
+        assert deliver(b"null", message_id="m-poison") is Status.DEAD_LETTERED
+        assert deliver(b"null", message_id="m-poison") is Status.DUPLICATE
+        assert deliver(b"null") is Status.DEAD_LETTERED
+        assert deliver(b"null") is Status.DUPLICATE
+        assert channel.acked == [1, 2, 3, 4]
+        assert len(channel.published) == 2
+        assert _count("dead_letters") == 2
+
+    def test_poison_message_with_a_new_error_is_dead_lettered_again(
+        self, deliver: Deliverer, channel: FakeChannel
+    ) -> None:
+        assert deliver(b"null", message_id="m-poison") is Status.DEAD_LETTERED
+        assert deliver(b"{", message_id="m-poison") is Status.DEAD_LETTERED
+        assert len(channel.published) == 2
+        assert _count("dead_letters") == 1
+
+    def test_poison_message_during_a_database_outage_is_requeued(
+        self, deliver: Deliverer, channel: FakeChannel, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        @contextmanager
+        def unavailable() -> Iterator[db.Connection]:
+            raise psycopg.OperationalError("connection refused")
+            yield
+
+        monkeypatch.setattr(consumer.db, "conn", unavailable)
+        with pytest.raises(DatabaseUnavailableError):
+            deliver(b"null", message_id="m-poison")
+        assert channel.nacked == [(1, True)]
+        assert channel.acked == []
+        assert channel.published == []
 
     def test_database_outage_requeues_and_asks_to_reconnect(
         self, deliver: Deliverer, channel: FakeChannel, monkeypatch: pytest.MonkeyPatch
@@ -272,3 +307,4 @@ class TestFailures:
         assert published.properties is not None
         assert "RuntimeError: model crashed" in str((published.properties.headers or {})["error"])
         assert (_count("companies"), _count("processed_messages")) == (0, 0)
+        assert _count("dead_letters") == 0

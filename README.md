@@ -56,8 +56,11 @@ just test
 
 Other targets:
 
+- `just lint` runs ruff (lint and format check) and pyright, as CI does.
 - `just test-chaos` runs only the fault-injection tests.
-- `just eval` scores the recommendations and writes `eval/results.md`.
+- `just eval` scores the recommendations and writes `eval/results.md`. It exits 1 on this feed, because
+  bge-small doesn't beat the bag-of-words baseline until exact-text twins are removed (see
+  [`DESIGN.md`](DESIGN.md#evaluation)).
 - `just down` stops everything and deletes the data.
 
 If ports 5432, 5672 or 15672 are taken, export `POSTGRES_PORT`, `RABBITMQ_PORT` or `RABBITMQ_UI_PORT` before

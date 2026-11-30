@@ -42,7 +42,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.chaos]
 FEED = Path(__file__).resolve().parents[1] / "data" / "feed.jsonl"
 FEED_LINES = FEED.read_bytes().splitlines()
 FEED_COMPANIES = 2_000
-FEED_POISON_MESSAGES = 37
+FEED_DISTINCT_POISON_MESSAGES = 32
 
 
 def _replay(deliver: Deliverer, lines: list[bytes]) -> Counter[Status]:
@@ -64,7 +64,8 @@ def _outcome() -> list[tuple[Any, ...]]:
 def _reset() -> None:
     with database.conn() as connection:
         connection.execute(
-            "TRUNCATE companies, processed_messages, company_events, pending_strike_offs"
+            "TRUNCATE companies, processed_messages, company_events, pending_strike_offs, "
+            "dead_letters"
         )
 
 
@@ -106,8 +107,11 @@ def test_full_feed_stores_every_company(deliver: Deliverer, channel: FakeChannel
 
     assert len(outcome) == FEED_COMPANIES
     assert all(has_embedding for *_, has_embedding in outcome)
-    assert statuses[Status.DEAD_LETTERED] == FEED_POISON_MESSAGES
-    assert len(channel.published) == FEED_POISON_MESSAGES
+    assert statuses[Status.DEAD_LETTERED] == FEED_DISTINCT_POISON_MESSAGES
+    assert len(channel.published) == FEED_DISTINCT_POISON_MESSAGES
+    with database.conn() as connection:
+        row = connection.execute("SELECT count(*) FROM dead_letters").fetchone()
+    assert row == (FEED_DISTINCT_POISON_MESSAGES,)
     assert {message.routing_key for message in channel.published} == {DEAD_LETTER_QUEUE}
     assert len(channel.acked) == len(FEED_LINES)
     assert channel.nacked == []
@@ -119,7 +123,7 @@ def test_redelivering_the_whole_feed_changes_nothing(deliver: Deliverer) -> None
     _replay(deliver, FEED_LINES)
     before = _outcome()
     again = _replay(deliver, FEED_LINES)
-    assert set(again) == {Status.DUPLICATE, Status.DEAD_LETTERED}
+    assert set(again) == {Status.DUPLICATE}
     assert _outcome() == before
 
 
@@ -173,6 +177,18 @@ def test_out_of_order_updates_apply_newest(db: Database, queues: str) -> None:
 
     assert consumer.statuses == [Status.STORED, Status.STALE]
     assert db.companies() == {"SYN-000007": expected_v2}
+
+
+def test_malformed_published_twice_is_dead_lettered_once(db: Database, queues: str) -> None:
+    malformed = b'{"type": "company-upserted", "registrationNumber": '
+    consumer = _consumer(db, queues)
+    with running(consumer):
+        publish(queues, [malformed, malformed])
+        consumer.wait_for(2)
+
+    assert consumer.statuses == [Status.DEAD_LETTERED, Status.DUPLICATE]
+    assert len(dead_letters(queues)) == 1
+    assert db.count("dead_letters") == 1
 
 
 def test_malformed_lands_in_dlq(db: Database, queues: str) -> None:

@@ -6,7 +6,9 @@ Delivery is at-least-once, so every message is handled the same way whether it i
 redelivery or a duplicate:
 
 1. Parse it. A message that is not a usable event is copied to `company-events-dlq` with an
-   `error` header and acked, so a poison message never blocks the queue.
+   `error` header and acked, so a poison message never blocks the queue. It is recorded in
+   `dead_letters`, so a replay of the same bytes with the same error is acked as a duplicate
+   instead of filling the dead-letter queue again.
 2. Pick its id: the AMQP `message_id`, else the event's own `message_id`, else the SHA-256 of
    the body.
 3. In one transaction: record the id in `processed_messages` (a second delivery stops here),
@@ -189,6 +191,12 @@ WHERE (EXCLUDED.source_updated_at, EXCLUDED.source_message_id)
 _TAKE_STRIKE_OFF_SQL: Final = """
 DELETE FROM pending_strike_offs WHERE company_id = %s
 RETURNING source_updated_at, source_message_id
+"""
+
+_RECORD_DEAD_LETTER_SQL: Final = """
+INSERT INTO dead_letters (message_id, error) VALUES (%s, %s)
+ON CONFLICT (message_id) DO UPDATE SET error = EXCLUDED.error, dead_lettered_at = now()
+WHERE dead_letters.error <> EXCLUDED.error
 """
 
 _AUDIT_SQL: Final = """
@@ -436,7 +444,7 @@ class Consumer:
             raw: Any = json.loads(body)
         except ValueError as exc:
             CONSUMER_ERRORS.labels(ErrorType.PARSE).inc()
-            return self._dead_letter(channel, delivery_tag, amqp_message_id, body, exc, logger)
+            return self._dead_letter_once(channel, delivery_tag, amqp_message_id, body, exc, logger)
 
         message_id = resolve_message_id(amqp_message_id, event, body)
         logger = logger.bind(message_id=message_id, company_id=event.id)
@@ -459,6 +467,46 @@ class Consumer:
         logger.info("event handled", status=status.value)
         return status
 
+    def _dead_letter_once(
+        self,
+        channel: DeliveryChannel,
+        delivery_tag: int,
+        amqp_message_id: str | None,
+        body: bytes,
+        error: Exception,
+        logger: Any,
+    ) -> Status:
+        """Dead-letter a message that cannot be parsed, unless it already was, with this error.
+
+        The id is the AMQP `message_id`, else the SHA-256 of the body. The `dead_letters` row and
+        the publish share one transaction: it commits after the publish is confirmed, and the
+        message is acked after the commit. A failed publish records nothing, and a failed commit
+        requeues the message, so the worst case is a second copy in the dead-letter queue, never
+        a lost one. A different error for the same id, as after a parser change, dead-letters it
+        again. Only parse failures are deduplicated: an unexpected error while applying an event
+        may be transient, and a replay should retry it.
+        """
+        message_id = amqp_message_id or hashlib.sha256(body).hexdigest()
+        reason = _error_reason(error)
+        try:
+            with db.conn() as connection:
+                recorded = connection.execute(_RECORD_DEAD_LETTER_SQL, (message_id, reason))
+                is_new = recorded.rowcount > 0
+                if is_new:
+                    _publish_dead_letter(channel, amqp_message_id, body, reason)
+        except psycopg.OperationalError as exc:
+            CONSUMER_ERRORS.labels(ErrorType.DATABASE).inc()
+            EVENTS_CONSUMED.labels(Status.REQUEUED).inc()
+            logger.warning("database unavailable, requeueing", error=repr(exc))
+            channel.basic_nack(delivery_tag=delivery_tag, requeue=True)
+            raise DatabaseUnavailableError from exc
+        channel.basic_ack(delivery_tag=delivery_tag)
+        if not is_new:
+            logger.info("event handled", status=Status.DUPLICATE.value)
+            return Status.DUPLICATE
+        logger.warning("dead-lettered", error=reason)
+        return Status.DEAD_LETTERED
+
     def _dead_letter(
         self,
         channel: DeliveryChannel,
@@ -468,20 +516,30 @@ class Consumer:
         error: Exception,
         logger: Any,
     ) -> Status:
-        reason = f"{type(error).__name__}: {error}"[:MAX_ERROR_HEADER_LENGTH]
-        channel.basic_publish(
-            exchange="",
-            routing_key=DEAD_LETTER_QUEUE,
-            body=body,
-            properties=BasicProperties(
-                headers={"error": reason},
-                message_id=message_id,
-                delivery_mode=pika.DeliveryMode.Persistent,
-            ),
-        )
+        reason = _error_reason(error)
+        _publish_dead_letter(channel, message_id, body, reason)
         channel.basic_ack(delivery_tag=delivery_tag)
         logger.warning("dead-lettered", error=reason)
         return Status.DEAD_LETTERED
+
+
+def _error_reason(error: Exception) -> str:
+    return f"{type(error).__name__}: {error}"[:MAX_ERROR_HEADER_LENGTH]
+
+
+def _publish_dead_letter(
+    channel: DeliveryChannel, message_id: str | None, body: bytes, reason: str
+) -> None:
+    channel.basic_publish(
+        exchange="",
+        routing_key=DEAD_LETTER_QUEUE,
+        body=body,
+        properties=BasicProperties(
+            headers={"error": reason},
+            message_id=message_id,
+            delivery_mode=pika.DeliveryMode.Persistent,
+        ),
+    )
 
 
 def main() -> None:

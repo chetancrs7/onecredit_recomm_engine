@@ -1,5 +1,6 @@
 """API behaviour that needs no database: probes, validation, error shapes, request ids, metrics."""
 
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from company_recs import api, db
 from company_recs.api import PROBLEM_JSON, REQUEST_ID_HEADER
+from company_recs.config import get_settings
 
 
 @pytest.fixture
@@ -18,7 +20,7 @@ def client() -> TestClient:
 
 
 @contextmanager
-def _database_down() -> Iterator[db.Connection]:
+def _database_down(timeout: float | None = None) -> Iterator[db.Connection]:
     raise psycopg.OperationalError("connection refused")
     yield
 
@@ -71,6 +73,23 @@ def test_database_outage_is_a_503_problem(
     assert response.headers["content-type"].startswith(PROBLEM_JSON)
     assert response.headers["retry-after"] == "1"
     assert response.json()["title"] == "Service Unavailable"
+
+
+def test_unreachable_database_is_a_503_within_the_wait_timeout(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:1/companies")
+    get_settings.cache_clear()
+    db.close_pool()
+    try:
+        started = time.perf_counter()
+        response = client.get("/companies/SYN-000001/similar")
+        elapsed = time.perf_counter() - started
+    finally:
+        db.close_pool(timeout=0.1)
+        get_settings.cache_clear()
+    assert response.status_code == 503
+    assert elapsed < api.DB_WAIT_TIMEOUT_S + 2
 
 
 def test_unknown_route_is_a_404_problem(client: TestClient) -> None:
