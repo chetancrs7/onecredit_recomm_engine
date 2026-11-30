@@ -29,20 +29,20 @@ SAMPLE = FEED.read_bytes().splitlines()[:400]
 
 
 def _expected(bodies: list[bytes]) -> tuple[int, int, int]:
-    """How many distinct valid messages, companies and poison messages `bodies` contain."""
+    """How many distinct valid messages, companies and distinct poison messages `bodies` has."""
     message_ids: set[str] = set()
     companies: set[str] = set()
-    poison = 0
+    poison: set[str] = set()
     for body in bodies:
         try:
             event = parse_event(body)
         except ValueError:
-            poison += 1
+            poison.add(message_id_of(body))
             continue
         message_ids.add(message_id_of(body))
         if event.is_active:
             companies.add(event.id)
-    return len(message_ids), len(companies), poison
+    return len(message_ids), len(companies), len(poison)
 
 
 def _database_errors() -> float:

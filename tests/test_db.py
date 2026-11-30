@@ -36,11 +36,12 @@ def test_migrations_create_tables_and_indexes(migrated: str) -> None:
         "companies_category_state_idx",
         "companies_description_hash_idx",
     } <= indexes
-    assert {"pending_strike_offs"} <= tables
+    assert {"pending_strike_offs", "dead_letters"} <= tables
     assert {
         ("001_init.sql",),
         ("002_description_hash_idx.sql",),
         ("003_pending_strike_offs.sql",),
+        ("004_dead_letters.sql",),
     } <= set(applied)
 
 

@@ -20,7 +20,9 @@ from company_recs.consumer import DEAD_LETTER_QUEUE, SOURCE_QUEUE, Consumer, dec
 
 PGVECTOR_IMAGE: Final = "pgvector/pgvector:0.8.7-pg16"
 RABBITMQ_IMAGE: Final = "rabbitmq:3.13.7-management"
-TRUNCATE_ALL: Final = "TRUNCATE companies, processed_messages, company_events, pending_strike_offs"
+TRUNCATE_ALL: Final = (
+    "TRUNCATE companies, processed_messages, company_events, pending_strike_offs, dead_letters"
+)
 
 
 @pytest.fixture(scope="session")
