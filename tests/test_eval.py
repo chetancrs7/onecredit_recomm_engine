@@ -234,6 +234,31 @@ class TestRun:
         assert report.scores[BGE_SMALL].ndcg <= report.scores[HASHED_BOW].ndcg
         assert evaluation.main(["--output", str(tmp_path / "results.md")]) == 1
 
+    def test_bge_small_breaks_score_ties_by_id(self, clean_db: str) -> None:
+        tied = _axis("Agriculture", 0)
+        with db.conn() as connection:
+            for number in reversed(range(12)):
+                vector = tied if number < 10 else _axis("Technology", number)
+                connection.execute(
+                    """
+                    INSERT INTO companies (id, name, category, state, description, embedding,
+                                           source_updated_at, source_message_id)
+                    VALUES (%s, %s, %s, 'Perak', 'planting crops', %s, now(), 'test')
+                    """,
+                    (
+                        f"SYN-{number:06d}",
+                        f"Company {number}",
+                        None if number % 3 == 0 else "Agriculture",
+                        vector,
+                    ),
+                )
+            candidates = evaluation.load_candidates(connection)
+            by_id = {company.id: company for company in candidates}
+            retrieve = evaluation.bge_small_retriever(connection, candidates)
+            first = [n.company.id for n in retrieve(by_id["SYN-000009"])]
+            again = [n.company.id for n in retrieve(by_id["SYN-000009"])]
+        assert first == again == ["SYN-000000", "SYN-000001", "SYN-000002", "SYN-000003"]
+
     def test_queries_skip_short_descriptions_missing_categories_and_struck_off(
         self, clean_db: str
     ) -> None:

@@ -9,6 +9,11 @@ is relevant when its category equals the query's. Three retrievers run over the 
 - `bge-small`: the stored `embedding` column, queried with the API's own `find_similar`, so the
   SQL, the self-exclusion, the `is_active` filter and the HNSW index are the ones in production.
 
+Both similarity retrievers give equal scores to the lower id first. Many companies share a
+description, so ties decide a large part of the first table, and HNSW's own order for them
+depends on how the index was built: without a fixed rule, two rebuilds of the same feed gave
+bge-small an NDCG@4 of 0.9498 and 0.9447, enough to decide whether it beat the bag of words.
+
 The feed reuses descriptions heavily (174 distinct descriptions for 2,000 companies), so most
 queries have several companies with exactly the same text, and any text retriever finds those
 first. A second table therefore repeats the eval with those exact-text twins removed from each
@@ -200,17 +205,27 @@ def hashed_bow_retriever(
 def bge_small_retriever(
     connection: db.Connection, candidates: Sequence[Company], k: int = K, skip: Skip = keep_all
 ) -> Retriever:
-    """The API's `find_similar` over the stored bge-small embeddings.
+    """The API's `find_similar` over the stored bge-small embeddings, with ties broken by id.
 
     With `skip`, it asks for as many extra neighbours as there are skipped candidates, then drops
-    those.
+    those. HNSW returns companies with equal scores in whatever order its graph happens to hold
+    them, and many companies share a description, so the limit grows until every company tied
+    with the k-th kept score is fetched. Ties then go to the lower id, as in the bag of words, so
+    the scores are the same for every rebuild of the index.
     """
     by_id = {company.id: company for company in candidates}
 
     def retrieve(query: Company) -> list[Neighbour]:
         skipped = sum(1 for c in candidates if c.id != query.id and skip(query, c))
-        _, similar = find_similar(connection, query.id, k + skipped)
-        kept = [c for c in similar if not skip(query, by_id[c.id])]
+        limit = k + skipped
+        while True:
+            _, similar = find_similar(connection, query.id, limit)
+            kept = [c for c in similar if not skip(query, by_id[c.id])]
+            exhausted = len(similar) < limit
+            if exhausted or (len(kept) >= k and similar[-1].score < kept[k - 1].score):
+                break
+            limit *= 2
+        kept.sort(key=lambda company: (-company.score, company.id))
         return [Neighbour(by_id[company.id], company.score) for company in kept[:k]]
 
     return retrieve
@@ -321,7 +336,8 @@ def render(report: Report) -> str:
         f"the first relevant neighbour in the top {K}, else 0. All are means over the queries.",
         f"- **Retrievers:** `{RANDOM}` (seed {report.seed}); `{HASHED_BOW}` (SHA-256 token "
         f"hashing into {EMBED_DIM} buckets, exact cosine); `{BGE_SMALL}` ({MODEL_NAME}, the "
-        "stored embeddings through the API's SQL and HNSW index).",
+        "stored embeddings through the API's SQL and HNSW index). For both of the last two, equal "
+        "scores go to the lower id.",
         "",
         *_table(report.scores),
         "",
@@ -337,7 +353,7 @@ def render(report: Report) -> str:
         "",
         "## Sample queries",
         "",
-        f"Top {K} from `{BGE_SMALL}`, as the API returns them.",
+        f"Top {K} from `{BGE_SMALL}`, with equal scores in id order.",
     ]
     for query, neighbours in report.samples:
         lines += [
